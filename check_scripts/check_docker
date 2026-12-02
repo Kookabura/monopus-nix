@@ -43,7 +43,11 @@ DEFAULT_LOGS_SINCE = '300'
 DEFAULT_ERROR_PATTERN = r'\b(?:errors?|exceptions?|fatal|critical|panic|traceback)\b'
 DEFAULT_WARNING_PATTERN = r'\bwarn(?:ing)?s?\b'
 LOG_LEVEL_PATTERN = re.compile(
-    r'(?:^|[\s\[\]:])(?P<level>TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|FATAL|CRITICAL|PANIC)(?=[\s\]:]|$)',
+    r'^\s*'
+    r'(?:\d{4}[-/]\d{2}[-/]\d{2}[T ][0-9:.,]+(?:Z|[+-]\d{2}:?\d{2})?\s+)?'
+    r'(?:\[[^\]\r\n]+\]\s+)*'
+    r'\[?(?P<level>TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|FATAL|CRITICAL|PANIC|EXCEPTION|TRACEBACK)'
+    r'(?=[\s\]:]|$)',
     re.IGNORECASE)
 DEFAULT_PORT = 2375
 DEFAULT_MEMORY_UNITS = 'B'
@@ -571,8 +575,8 @@ def count_log_events(response, tty, error_pattern, warning_pattern):
     def classify(line):
         line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)
         if error_pattern.pattern == DEFAULT_ERROR_PATTERN and warning_pattern.pattern == DEFAULT_WARNING_PATTERN:
-            # Prefer the declared severity to words in an INFO message's payload.
-            # In particular, workers log check parameters named "warning" and "critical".
+            # Only severity markers count by default. Job fields named "warning" or
+            # "critical" and words inside an informational payload are not log levels.
             level = None
             if line.lstrip().startswith('{'):
                 try:
@@ -586,13 +590,14 @@ def count_log_events(response, tty, error_pattern, warning_pattern):
                             level = record['log'].get('level')
                 except ValueError:
                     pass
-            if not isinstance(level, str):
-                match = LOG_LEVEL_PATTERN.search(line[:160])
+            else:
+                match = LOG_LEVEL_PATTERN.match(line)
                 level = match.group('level') if match else None
-            if isinstance(level, str):
-                if level.lower() in ('trace', 'debug', 'info', 'notice', 'warn', 'warning',
-                                     'error', 'fatal', 'critical', 'panic'):
-                    line = level
+            if not isinstance(level, str) or level.lower() not in (
+                    'trace', 'debug', 'info', 'notice', 'warn', 'warning',
+                    'error', 'fatal', 'critical', 'panic', 'exception', 'traceback'):
+                return 0, 0
+            line = level
         if error_pattern.search(line):
             return 1, 0
         return 0, int(bool(warning_pattern.search(line)))
@@ -928,9 +933,9 @@ def process_args(args):
                         metavar='SECONDS',
                         help='Log lookback window as a positive whole number of seconds. (default: 300)')
     parser.add_argument('--log-error-pattern', type=parse_log_pattern, default=DEFAULT_ERROR_PATTERN,
-                        help='Case-insensitive regex for error log lines. Matches produce CRITICAL.')
+                        help='Override severity detection with case-insensitive regex matching the full log line. Error matches produce CRITICAL.')
     parser.add_argument('--log-warning-pattern', type=parse_log_pattern, default=DEFAULT_WARNING_PATTERN,
-                        help='Case-insensitive regex for warning log lines. Matches produce CRITICAL.')
+                        help='Override severity detection with case-insensitive regex matching the full log line. Warning matches produce CRITICAL.')
 
     # Health
     parser.add_argument('--health',

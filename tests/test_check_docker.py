@@ -3,9 +3,11 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
@@ -25,6 +27,24 @@ def container(state='running', logs=b'', tty=False, log_status=200):
     started = datetime.now(timezone.utc) - timedelta(hours=2)
     return {'State': {'Status': state, 'StartedAt': started.strftime('%Y-%m-%dT%H:%M:%S.123456789Z')},
             'Config': {'Tty': tty}, 'logs': logs, 'log_status': log_status}
+
+
+class ScriptFormatTests(unittest.TestCase):
+    def test_linux_shebang_and_line_endings(self):
+        raw = SCRIPT.read_bytes()
+        self.assertEqual(raw.split(b'\n', 1)[0], b'#!/usr/bin/env python3')
+        self.assertNotIn(b'\r', raw, 'Linux executable must use LF line endings')
+
+    @unittest.skipUnless(os.name == 'posix', 'Direct shebang execution requires POSIX')
+    def test_direct_execution_through_shebang(self):
+        # Installation sets the executable bit; reproduce that without changing the source.
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'check_docker'
+            executable.write_bytes(SCRIPT.read_bytes())
+            executable.chmod(0o755)
+            result = subprocess.run([str(executable), '--help'], capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('--logs-since', result.stdout)
 
 
 class LogDecoderTests(unittest.TestCase):
@@ -54,6 +74,28 @@ class LogDecoderTests(unittest.TestCase):
                    b'{"severity":"warning","message":"error counter is zero"}\n'
                    b'{"log":{"level":"error"},"message":"failed"}\n')
         self.assertEqual(self.counts(payload, tty=True), (1, 1))
+
+    def test_worker_info_job_from_production(self):
+        line = '''INFO:root:b'{"id": 3468, "command": "check_website", "address": "nnplus.ru", "state": 0, "updatedon": "2026-12-02 18:25:43", "visual": false, "first_check": false, "warning": "1", "critical": "2"}'\n'''
+        payload = line.encode()
+        self.assertEqual(self.counts(payload, tty=True), (0, 0))
+        self.assertEqual(self.counts(frame(payload)), (0, 0))
+
+    def test_unstructured_keywords_are_not_severity(self):
+        payload = (b'No errors or warnings\n'
+                   b'{"warning": "1", "critical": "2"}\n'
+                   b'Job result contains ERROR: remote server unavailable\n'
+                   b'{"message":"ERROR: a monitored check failed"}\n')
+        self.assertEqual(self.counts(payload, tty=True), (0, 0))
+
+    def test_recognized_prefixes_and_real_severities(self):
+        payload = (b'ERROR:root:request failed\n'
+                   b'WARNING:root:retrying\n'
+                   b'2026-12-02 18:25:43 [check_worker] ERROR: request failed\n'
+                   b'2026-12-02T18:25:43.123456789Z [WARNING] retrying\n'
+                   b'2026/12/02 18:25:43 [error] 123: upstream failed\n'
+                   b'Traceback (most recent call last):\n')
+        self.assertEqual(self.counts(payload, tty=True), (4, 2))
 
     def test_truncated_or_invalid_frame_is_not_ok(self):
         for payload in (b'\x01', frame(b'ERROR')[:-1], b'badhead!'):
@@ -211,6 +253,14 @@ class DockerCliTests(unittest.TestCase):
         code, output = self.run_check('--log-error-pattern', r'\blevel=E\b')
         self.assertEqual(code, 2)
         self.assertIn('log_events_worker-1=1;', output)
+
+    def test_worker_payloads_do_not_raise_critical(self):
+        self.containers['worker-1']['logs'] = frame(
+            b'INFO:root:b\'{"warning":"1","critical":"2"}\'\n'
+            b'{"warning":"1","critical":"2"}\n')
+        code, output = self.run_check()
+        self.assertEqual(code, 0)
+        self.assertIn('log_events_worker-1=0;', output)
 
 
 if __name__ == '__main__':

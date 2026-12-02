@@ -1,0 +1,2 @@
+# Linux executes this file directly; CRLF makes env look for "python3\r".
+/check_scripts/check_docker text eol=lf
