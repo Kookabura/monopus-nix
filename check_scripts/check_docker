@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # logging.basicConfig(level=logging.DEBUG)
 import argparse
+import codecs
 import json
 import logging
 import math
@@ -38,6 +39,12 @@ dependency.
 
 DEFAULT_SOCKET = '/var/run/docker.sock'
 DEFAULT_TIMEOUT = 10.0
+DEFAULT_LOGS_SINCE = '300'
+DEFAULT_ERROR_PATTERN = r'\b(?:errors?|exceptions?|fatal|critical|panic|traceback)\b'
+DEFAULT_WARNING_PATTERN = r'\bwarn(?:ing)?s?\b'
+LOG_LEVEL_PATTERN = re.compile(
+    r'(?:^|[\s\[\]:])(?P<level>TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|FATAL|CRITICAL|PANIC)(?=[\s\]:]|$)',
+    re.IGNORECASE)
 DEFAULT_PORT = 2375
 DEFAULT_MEMORY_UNITS = 'B'
 DEFAULT_HEADERS = [('Accept', 'application/vnd.docker.distribution.manifest.v2+json')]
@@ -381,7 +388,10 @@ def get_digest_from_registry(url):
 
 def set_rc(new_rc):
     global rc
-    rc = new_rc if new_rc > rc else rc
+    # A confirmed failure must not be hidden by an unavailable log stream.
+    priority = {-1: -1, OK_RC: 0, WARNING_RC: 1, UNKNOWN_RC: 2, CRITICAL_RC: 3}
+    if priority[new_rc] > priority[rc]:
+        rc = new_rc
 
 
 def ok(message):
@@ -509,6 +519,136 @@ def normalize_state(status_info):
 
 # Checks
 #############################################################################################
+
+def parse_log_window(value):
+    if not re.fullmatch(r'[0-9]+', value) or int(value) <= 0:
+        raise argparse.ArgumentTypeError('Use a positive whole number of seconds, for example 300')
+    return int(value)
+
+
+def parse_log_pattern(value):
+    try:
+        return re.compile(value, re.IGNORECASE)
+    except re.error as error:
+        raise argparse.ArgumentTypeError(str(error))
+
+
+def iter_log_chunks(response, tty):
+    """Decode Docker's non-TTY eight-byte frames without loading all logs into RAM."""
+    if tty:
+        while True:
+            chunk = response.read(65536)
+            if not chunk:
+                return
+            yield 1, chunk
+    else:
+        while True:
+            header = response.read(8)
+            if not header:
+                return
+            while len(header) < 8:
+                more = response.read(8 - len(header))
+                if not more:
+                    raise ValueError('Incomplete Docker log header')
+                header += more
+            if header[0] not in (1, 2) or header[1:4] != b'\x00\x00\x00':
+                raise ValueError('Invalid Docker log frame')
+            remaining = int.from_bytes(header[4:8], 'big')
+            while remaining:
+                chunk = response.read(min(remaining, 65536))
+                if not chunk:
+                    raise ValueError('Incomplete Docker log frame')
+                remaining -= len(chunk)
+                yield header[0], chunk
+
+
+def count_log_events(response, tty, error_pattern, warning_pattern):
+    # stdout/stderr frames can interleave and split both lines and UTF-8 characters.
+    decoders = {stream: codecs.getincrementaldecoder('utf-8')('replace') for stream in (1, 2)}
+    pending = {1: '', 2: ''}
+    errors = warnings = 0
+
+    def classify(line):
+        line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)
+        if error_pattern.pattern == DEFAULT_ERROR_PATTERN and warning_pattern.pattern == DEFAULT_WARNING_PATTERN:
+            # Prefer the declared severity to words in an INFO message's payload.
+            # In particular, workers log check parameters named "warning" and "critical".
+            level = None
+            if line.lstrip().startswith('{'):
+                try:
+                    record = json.loads(line)
+                    if isinstance(record, dict):
+                        for key in ('level', 'severity', 'levelname', 'severity_text', 'log.level'):
+                            if isinstance(record.get(key), str):
+                                level = record[key]
+                                break
+                        if level is None and isinstance(record.get('log'), dict):
+                            level = record['log'].get('level')
+                except ValueError:
+                    pass
+            if not isinstance(level, str):
+                match = LOG_LEVEL_PATTERN.search(line[:160])
+                level = match.group('level') if match else None
+            if isinstance(level, str):
+                if level.lower() in ('trace', 'debug', 'info', 'notice', 'warn', 'warning',
+                                     'error', 'fatal', 'critical', 'panic'):
+                    line = level
+        if error_pattern.search(line):
+            return 1, 0
+        return 0, int(bool(warning_pattern.search(line)))
+
+    for stream, chunk in iter_log_chunks(response, tty):
+        lines = (pending[stream] + decoders[stream].decode(chunk)).split('\n')
+        pending[stream] = lines.pop()
+        for line in lines:
+            error, warning_count = classify(line)
+            errors += error
+            warnings += warning_count
+    for stream in (1, 2):
+        error, warning_count = classify(pending[stream] + decoders[stream].decode(b'', final=True))
+        errors += error
+        warnings += warning_count
+    return errors, warnings
+
+
+@multithread_execution()
+def check_container(container, logs_since, until, error_pattern, warning_pattern):
+    try:
+        inspection = get_container_info(container)
+        state = inspection['State']
+        running = normalize_state(state).lower() == 'running'
+        if not running:
+            critical('{} state is {} (expected running)'.format(container, normalize_state(state)))
+        else:
+            ok('{} running'.format(container))
+        uptime = 0
+        if running:
+            start = datetime.strptime(state['StartedAt'][:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc)
+            uptime = max(0, int(until - start.timestamp()))
+        performance_data.append('uptime_{}={}s;;;0;'.format(container, uptime))
+    except Exception as error:
+        detail = 'HTTP {}'.format(error.code) if isinstance(error, HTTPError) else type(error).__name__
+        unknown('{}: cannot inspect container ({})'.format(container, detail))
+        return
+
+    url = daemon + '/containers/{}/logs?stdout=1&stderr=1&follow=0&since={}&until={}'.format(
+        container, until - logs_since, until)
+    try:
+        with better_urllib_get.open(url, timeout=timeout) as response:
+            # This custom OpenerDirector has no HTTPErrorProcessor.
+            if response.status != 200:
+                raise HTTPError(url, response.status, response.reason, response.headers, None)
+            errors, warnings = count_log_events(response, inspection['Config'].get('Tty', False),
+                                                error_pattern, warning_pattern)
+        performance_data.extend(['errors_{}={};;;0;'.format(container, errors),
+                                 'warnings_{}={};;;0;'.format(container, warnings)])
+        if errors or warnings:
+            critical('{}: {} error(s), {} warning(s) in logs over the last {}s'.format(
+                container, errors, warnings, logs_since))
+    except Exception as error:
+        detail = 'HTTP {}'.format(error.code) if isinstance(error, HTTPError) else type(error).__name__
+        unknown('{}: cannot read logs ({})'.format(container, detail))
+
 
 @multithread_execution()
 @require_running(name='memory')
@@ -750,7 +890,7 @@ def process_args(args):
                         dest='present',
                         default=False,
                         action='store_true',
-                        help='Modifies --containers so that each RegEx must match at least one container.')
+                        help='Compatibility option: each explicit container pattern must now match by default.')
 
     # Threads
     parser.add_argument('--threads',
@@ -780,8 +920,18 @@ def process_args(args):
     parser.add_argument('--status',
                         dest='status',
                         action='store',
-                        type=str,
-                        help='Desired container status (running, exited, etc).')
+                        type=str.lower,
+                        choices=['running'],
+                        default='running',
+                        help='Deprecated compatibility option. Containers must always be running.')
+
+    parser.add_argument('--logs-since', type=parse_log_window, default=DEFAULT_LOGS_SINCE,
+                        metavar='SECONDS',
+                        help='Log lookback window as a positive whole number of seconds. (default: 300)')
+    parser.add_argument('--log-error-pattern', type=parse_log_pattern, default=DEFAULT_ERROR_PATTERN,
+                        help='Case-insensitive regex for error log lines. Matches produce CRITICAL.')
+    parser.add_argument('--log-warning-pattern', type=parse_log_pattern, default=DEFAULT_WARNING_PATTERN,
+                        help='Case-insensitive regex for warning log lines. Matches produce CRITICAL.')
 
     # Health
     parser.add_argument('--health',
@@ -844,9 +994,6 @@ def process_args(args):
 
     parser.add_argument('-V', action='version', version='%(prog)s {}'.format(__version__))
 
-    if len(args) == 0:
-        parser.print_help()
-
     parsed_args = parser.parse_args(args=args)
 
     global timeout
@@ -868,13 +1015,6 @@ def process_args(args):
     return parsed_args
 
 
-def no_checks_present(parsed_args):
-    # Look for all functions whose name starts with 'check_'
-    checks = [key[6:] for key in globals().keys() if key.startswith('check_')]
-    # Act like --present is a check though it is not implemented like one
-    return all(getattr(parsed_args, check) is None for check in checks) and not parsed_args.present
-
-
 def socketfile_permissions_failure(parsed_args):
     if connection_type == 'socket':
         return not (os.path.exists(parsed_args.connection)
@@ -886,16 +1026,8 @@ def socketfile_permissions_failure(parsed_args):
 
 
 def print_results():
-    if no_ok:
-        # Remove all the "OK"s
-        filtered_messages = [message for message in messages if not message.startswith('OK: ')]
-        if len(filtered_messages) == 0:
-            messages_concat = 'OK'
-        else:
-            messages_concat = '; '.join(filtered_messages)
-
-    else:
-        messages_concat = '; '.join(messages)
+    filtered_messages = sorted(message for message in messages if not message.startswith('OK: '))
+    messages_concat = '; '.join(filtered_messages) if filtered_messages else 'OK: all containers running; no error or warning log entries'
 
     if no_performance or len(performance_data) == 0:
         print(messages_concat)
@@ -919,7 +1051,7 @@ def perform_checks(raw_args):
     no_ok = args.no_ok
 
     global no_performance
-    no_performance = args.no_ok
+    no_performance = args.no_performance
 
     if socketfile_permissions_failure(args):
         unknown("Cannot access docker socket file. User ID={}, socket file={}".format(os.getuid(), args.connection))
@@ -929,23 +1061,19 @@ def perform_checks(raw_args):
         unknown("You can not use --present without --containers")
         return
 
-    if no_checks_present(args):
-        unknown("No checks specified.")
-        return
-
     # Here is where all the work happens
     #############################################################################################
-    containers = get_containers(args.containers, args.present)
+    # An explicitly requested container must never silently disappear from monitoring.
+    containers = get_containers(args.containers, args.containers != ['all'])
 
     if len(containers) == 0 and not args.present:
-        unknown("No containers names found matching criteria")
+        critical("No containers names found matching criteria")
         return
 
-    for container in containers:
+    until = int(datetime.now(timezone.utc).timestamp())
+    for container in sorted(containers):
 
-        # Check status
-        if args.status:
-            check_status(container, args.status)
+        check_container(container, args.logs_since, until, args.log_error_pattern, args.log_warning_pattern)
 
         # Check version
         if args.version:

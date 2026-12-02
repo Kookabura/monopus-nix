@@ -14,3 +14,24 @@ bash inst_wrapper.sh
 6. Config file is located in /etc/monopus.cfg
 
 You should get new server on monOpus.io panel with common checks.
+
+## Docker monitoring
+
+`check_docker` runs on the Linux agent, in `check_scripts/check_docker`.
+It checks that every selected container is running and scans its stdout/stderr logs.
+
+```sh
+/opt/monopus/check_scripts/check_docker --containers monopus-worker-1 monopus-worker-2 --logs-since 300
+```
+
+- `--containers` accepts one or more full-name regular expressions, as before. Omit it to check all containers. A missing requested name/pattern or an empty container list produces CRITICAL.
+- `--logs-since` sets the lookback window as a positive integer in seconds, without a suffix. Default: `300` (5 minutes); examples: `900` (15 minutes), `3600` (1 hour). Set it at least as long as the check interval to avoid gaps. Overlapping windows can report the same entry in consecutive checks; counts are per window, not cumulative.
+- Running containers with no matching log lines return one `OK: all containers running; no error or warning log entries` message.
+- A non-running container, an error log line or a warning log line produces CRITICAL. Output lists only problems, with container names, actual states and log counts.
+- An inspection/log access failure (including an unsupported logging driver) produces UNKNOWN, without inventing zero log counts. A confirmed CRITICAL takes priority over UNKNOWN from another operation.
+- Default detection prefers declared text/JSON log severity, so an INFO message containing check parameters named `warning` or `critical` does not trigger an alert. Without a recognized severity, patterns match whole words, case-insensitively: `error(s)`, `exception(s)`, `fatal`, `critical`, `panic`, `traceback`; and `warn`, `warning(s)`. Each matching line counts once, with errors taking priority over warnings on the same line. ANSI color codes are ignored. Unstructured text such as `no errors` still matches. Use `--log-error-pattern` and `--log-warning-pattern` to override detection with regexes matching your application's severity format.
+- The obsolete `--status RUNNING` is accepted for existing configurations and can be removed. Other expected states are no longer supported.
+- System warning/critical thresholds are unnecessary for this check: any matching error or warning is CRITICAL. Existing optional resource threshold arguments keep their own behavior.
+- Performance data is emitted for each container: `uptime_<name>` in seconds since the latest start (zero while stopped), `errors_<name>` and `warnings_<name>` for the selected log window. `--no-ok` keeps metrics enabled; only `--no-performance` suppresses them.
+
+The companion `monopus` UI change supplies Russian/English metric labels and two shared graph axes: uptime on the left, log-event counts on the right. Warning lines are dotted. Deploy the agent script and UI changes together for the complete display.
