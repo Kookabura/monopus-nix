@@ -125,8 +125,8 @@ class DockerCliTests(unittest.TestCase):
         self.assertNotIn('worker-', message)
         for name in self.containers:
             self.assertRegex(metrics, 'uptime_' + name + r'=\d+s;;;0;')
-            self.assertIn('errors_' + name + '=0;;;0;', metrics)
-            self.assertIn('warnings_' + name + '=0;;;0;', metrics)
+            self.assertIn('log_events_' + name + '=0;;;0;', metrics)
+        self.assertEqual(len(metrics.split()), 2 * len(self.containers))
 
     def test_nonrunning_states_are_critical(self):
         for state in ('exited', 'paused', 'restarting', 'dead', 'created'):
@@ -143,13 +143,14 @@ class DockerCliTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('worker-1: 0 error(s), 1 warning(s)', output)
         self.assertNotIn('worker-2', output.split('|')[0])
-        self.assertIn('warnings_worker-1=1;', output)
+        self.assertIn('log_events_worker-1=1;', output)
 
     def test_errors_and_warnings_and_common_window(self):
         self.containers['worker-1']['logs'] = frame(b'ERROR failed\nWARNING slow\n', 2)
         code, output = self.run_check('--logs-since', '900')
         self.assertEqual(code, 2)
         self.assertIn('1 error(s), 1 warning(s) in logs over the last 900s', output)
+        self.assertIn('log_events_worker-1=2;', output)
         queries = [parse_qs(url.query) for url in self.requests if url.path.endswith('/logs')]
         self.assertEqual(len(queries), 2)
         self.assertEqual(queries[0]['until'], queries[1]['until'])
@@ -178,8 +179,8 @@ class DockerCliTests(unittest.TestCase):
         code, output = self.run_check()
         self.assertEqual(code, 3)
         self.assertIn('worker-1: cannot read logs (HTTP 500)', output)
-        self.assertNotIn('errors_worker-1=', output)
-        self.assertIn('errors_worker-2=0;', output)
+        self.assertNotIn('log_events_worker-1=', output)
+        self.assertIn('log_events_worker-2=0;', output)
 
     def test_confirmed_critical_takes_priority_over_unknown(self):
         self.containers['worker-1']['log_status'] = 500
@@ -203,13 +204,13 @@ class DockerCliTests(unittest.TestCase):
         self.containers = {'console': container(logs=b'INFO ready\nwarning: disk\n', tty=True)}
         code, output = self.run_check()
         self.assertEqual(code, 2)
-        self.assertIn('warnings_console=1;', output)
+        self.assertIn('log_events_console=1;', output)
 
     def test_custom_severity_pattern(self):
         self.containers['worker-1']['logs'] = frame(b'INFO no errors\nlevel=E failed\n')
         code, output = self.run_check('--log-error-pattern', r'\blevel=E\b')
         self.assertEqual(code, 2)
-        self.assertIn('errors_worker-1=1;', output)
+        self.assertIn('log_events_worker-1=1;', output)
 
 
 if __name__ == '__main__':

@@ -640,8 +640,7 @@ def check_container(container, logs_since, until, error_pattern, warning_pattern
                 raise HTTPError(url, response.status, response.reason, response.headers, None)
             errors, warnings = count_log_events(response, inspection['Config'].get('Tty', False),
                                                 error_pattern, warning_pattern)
-        performance_data.extend(['errors_{}={};;;0;'.format(container, errors),
-                                 'warnings_{}={};;;0;'.format(container, warnings)])
+        performance_data.append('log_events_{}={};;;0;'.format(container, errors + warnings))
         if errors or warnings:
             critical('{}: {} error(s), {} warning(s) in logs over the last {}s'.format(
                 container, errors, warnings, logs_since))
